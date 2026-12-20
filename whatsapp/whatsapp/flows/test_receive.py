@@ -5,21 +5,24 @@ import hashlib
 import hmac
 import json
 import secrets
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import frappe
 
 from whatsapp.whatsapp.api.messages import get_messages, send_flow, send_template
 from whatsapp.whatsapp.doctype.wa_message.wa_message import WAMessage
 from whatsapp.whatsapp.flows.flow_json_fixtures import DEAL_FEEDBACK, LEAD_QUALIFICATION
-from whatsapp.whatsapp.flows.meta_fixtures import messages_payload, nfm_reply
+from whatsapp.whatsapp.flows.meta_fixtures import (
+	messages_payload,
+	nfm_reply,
+	set_webhook_secret,
+	webhook_request,
+)
 from whatsapp.whatsapp.flows.template_fixtures import flow_button, template_doc
 from whatsapp.whatsapp.flows.test_send import FlowSendCase
 from whatsapp.whatsapp.webhook import handler
 
-# The fork refuses every unsigned webhook POST (PR-Foundry/framework#304), so responses are
-# delivered signed, as Meta signs them (PR-Foundry/framework#433).
-SECRET = "flow_response_secret"
+WEBHOOK_SECRET = "flow_response_secret"
 RATING = {"rating": "5", "comment": "Great"}
 LEAD_ANSWERS = {
 	"outcome": "interested",
@@ -36,7 +39,7 @@ class FlowResponseCase(FlowSendCase):
 
 	def setUp(self):
 		super().setUp()
-		frappe.db.set_single_value("WA Settings", "webhook_secret", SECRET)
+		set_webhook_secret(WEBHOOK_SECRET)
 		self.client.send_message.side_effect = lambda payload: {
 			"messages": [{"id": f"wamid.{secrets.token_hex(8)}"}]
 		}
@@ -72,12 +75,8 @@ class FlowResponseCase(FlowSendCase):
 
 	def deliver(self, message: dict) -> None:
 		payload = messages_payload(frappe.db.get_value("WA Account", self.account, "phone_id"), message)
-		raw = json.dumps(payload)
 		frappe.local.form_dict = frappe._dict(payload)
-		frappe.local.request = MagicMock(method="POST")
-		frappe.local.request.get_data.return_value = raw
-		digest = hmac.new(SECRET.encode(), raw.encode(), hashlib.sha256).hexdigest()
-		frappe.local.request.headers = {"X-Hub-Signature-256": f"sha256={digest}"}
+		frappe.local.request = webhook_request(payload, WEBHOOK_SECRET)
 		self.addCleanup(
 			lambda: delattr(frappe.local, "request") if hasattr(frappe.local, "request") else None
 		)
@@ -208,12 +207,9 @@ class IntegrationTestFlowResponseMatching(FlowResponseCase):
 		self.assertEqual((response.reply_to_message, response.flow), (None, None))
 		self.assertNotEqual(response.reference_doctype, "User")
 
-	def test_an_unmatched_response_goes_through_append_actions_and_still_fires_its_event(self):
+	def test_an_unmatched_response_goes_through_append_to_and_still_fires_its_event(self):
 		account = frappe.get_doc("WA Account", self.account)
-		account.append(
-			"append_actions",
-			{"trigger_on": "Incoming", "append_to": "ToDo", "message_field": "description"},
-		)
+		account.update({"append_to": "ToDo", "message_field": "description"})
 		account.save()
 		events = []
 		with patch.object(
@@ -224,15 +220,13 @@ class IntegrationTestFlowResponseMatching(FlowResponseCase):
 		):
 			response = self.respond(RATING)
 
-		self.assertEqual(response.reference_doctype, "ToDo")
 		self.assertEqual(response.message, "Form submitted")
-		self.assertEqual(
-			frappe.db.get_value("ToDo", response.reference_docname, "description"), "Form submitted"
-		)
+		[link] = frappe.get_doc("WA Profile", response.to).links
+		self.assertEqual(link.link_doctype, "ToDo")
+		self.assertEqual(frappe.db.get_value("ToDo", link.link_name, "description"), "Form submitted")
 		self.assertIn("on_flow_response", events)
-		answers = self.answers_of(response, ["ToDo", response.reference_docname])
 		self.assertEqual(
-			answers,
+			self.answers_of(response, ["ToDo", link.link_name]),
 			[
 				{"key": "rating", "label": "rating", "value": "5", "masked": False},
 				{"key": "comment", "label": "comment", "value": "Great", "masked": False},

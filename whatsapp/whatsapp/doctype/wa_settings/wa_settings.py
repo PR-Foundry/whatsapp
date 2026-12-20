@@ -1,8 +1,10 @@
 # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
-# import frappe
+from frappe import _
 from frappe.model.document import Document
+
+from whatsapp.whatsapp.api.outbound_url import validate_api_url
 
 
 class WASettings(Document):
@@ -14,11 +16,12 @@ class WASettings(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 
-		default_account: DF.Link | None
-		webhook_secret: DF.Data | None
+		webhook_secret: DF.Password | None
 		webhook_verify_token: DF.Data | None
 		whatsapp_api_url: DF.Data | None
 		whatsapp_api_version: DF.Data | None
 	# end: auto-generated types
 
-	pass
+	def validate(self):
+		if self.whatsapp_api_url and self.has_value_changed("whatsapp_api_url"):
+			validate_api_url(self.whatsapp_api_url, _(self.meta.get_label("whatsapp_api_url")))

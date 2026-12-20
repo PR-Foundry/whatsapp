@@ -8,6 +8,7 @@ from frappe.tests import IntegrationTestCase
 
 from whatsapp.patches.v1_0.fix_invalid_language_codes import execute as fix_invalid_language_codes
 from whatsapp.whatsapp.api.test_messages import WithoutHostAccessGuards
+from whatsapp.whatsapp.doctype.wa_account.test_wa_account import drop_permission_cache, make_user_with_rights
 from whatsapp.whatsapp.doctype.wa_template.wa_template import (
 	_ensure_language,
 	_mark_deleted_templates,
@@ -33,9 +34,10 @@ class IntegrationTestWATemplate(WithoutHostAccessGuards, IntegrationTestCase):
 		uid = frappe.generate_hash(length=6)
 		doc = frappe.get_doc(
 			doctype="WA Account",
+			app="whatsapp",
 			account_name=f"_Test Account {uid}",
 			status="Active",
-			phone_id="1234567890",
+			phone_id=f"phone_{uid}",
 			business_id="test_business",
 			app_id="test_app",
 			access_token="test_token",
@@ -293,6 +295,100 @@ class IntegrationTestWATemplate(WithoutHostAccessGuards, IntegrationTestCase):
 		self.assertEqual(fields_by_name.get("otp", ""), "")
 
 
+class IntegrationTestCreateTemplatePermission(WithoutHostAccessGuards, IntegrationTestCase):
+	"""Meta keeps a pushed template, so the permission check comes before the push."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.addClassCleanup(drop_permission_cache, "WA Template", "WA Account")
+		_ensure_language("en_US")
+		uid = frappe.generate_hash(length=6)
+		cls.account = (
+			frappe.get_doc(
+				doctype="WA Account",
+				app="whatsapp",
+				account_name=f"_Test Push Account {uid}",
+				status="Active",
+				phone_id=f"phone_{uid}",
+				business_id="test_business",
+				access_token="test_token",
+			)
+			.insert()
+			.name
+		)
+		cls.reader = make_user_with_rights({"WA Template": ("read",), "WA Account": ("read",)})
+		cls.author_without_account = make_user_with_rights({"WA Template": ("read", "write", "create")})
+		cls.account_reader = make_user_with_rights({"WA Account": ("read",)})
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+
+	def _template_data(self) -> dict:
+		uid = frappe.generate_hash(length=6)
+		return {
+			"template_label": f"_Test Push {uid}",
+			"template_name": f"_test_push_{uid}",
+			"template_type": "Utility",
+			"language": "en_US",
+			"message": "Hello",
+		}
+
+	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
+	def test_a_user_who_cannot_create_templates_sends_nothing_to_meta(self, MockWhatsApp):
+		frappe.set_user(self.reader)
+
+		with self.assertRaises(frappe.PermissionError):
+			create_template_and_push(self._template_data(), self.account)
+
+		MockWhatsApp.return_value.create_template.assert_not_called()
+
+	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
+	def test_a_user_who_cannot_edit_a_template_sends_nothing_to_meta(self, MockWhatsApp):
+		local = frappe.get_doc(doctype="WA Template", whatsapp_account=self.account, **self._template_data())
+		local.flags.from_sync = True
+		local.insert()
+		frappe.set_user(self.reader)
+
+		with self.assertRaises(frappe.PermissionError):
+			create_template_and_push({"name": local.name, "__islocal": False}, self.account)
+
+		MockWhatsApp.return_value.create_template.assert_not_called()
+
+	def test_editing_a_template_on_meta_checks_write_permission_first(self):
+		local = frappe.get_doc(
+			doctype="WA Template",
+			whatsapp_account=self.account,
+			whatsapp_template_id="tmpl_on_meta",
+			**self._template_data(),
+		)
+		local.flags.from_sync = True
+		local.insert()
+		frappe.set_user(self.account_reader)
+
+		with self.assertRaises(frappe.PermissionError) as ctx:
+			create_template_and_push({"name": local.name, "__islocal": False}, self.account)
+
+		self.assertNotIn("tmpl_on_meta", str(ctx.exception))
+
+	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
+	def test_a_user_who_cannot_read_the_account_sends_nothing_to_meta(self, MockWhatsApp):
+		frappe.set_user(self.author_without_account)
+
+		with self.assertRaises(frappe.PermissionError):
+			create_template_and_push(self._template_data(), self.account)
+
+		MockWhatsApp.return_value.create_template.assert_not_called()
+
+	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
+	def test_a_user_who_can_create_templates_pushes_one(self, MockWhatsApp):
+		MockWhatsApp.return_value.create_template.return_value = {"id": "tmpl_789", "status": "PENDING"}
+
+		result = create_template_and_push(self._template_data(), self.account)
+
+		self.assertEqual(result["whatsapp_template_id"], "tmpl_789")
+
+
 class IntegrationTestTemplateLanguages(IntegrationTestCase):
 	"""Meta scopes a template as (name, language), so variants are separate records here."""
 
@@ -309,9 +405,10 @@ class IntegrationTestTemplateLanguages(IntegrationTestCase):
 		return (
 			frappe.get_doc(
 				doctype="WA Account",
+				app="whatsapp",
 				account_name=f"_Test Lang Acc {uid}",
 				status="Active",
-				phone_id="1234567890",
+				phone_id=f"phone_{uid}",
 				business_id="test_business",
 				app_id="test_app",
 				access_token="test_token",
@@ -417,6 +514,42 @@ class IntegrationTestTemplateLanguages(IntegrationTestCase):
 		)
 		self.assertEqual(status, "Approved")
 
+	def _synced_label(self) -> str:
+		return frappe.db.get_value(
+			"WA Template",
+			{"template_name": self.template_name, "whatsapp_account": self.account},
+			"template_label",
+		)
+
+	def test_a_synced_template_gets_a_readable_label(self):
+		self.template_name = f"order__shipped_{self.uid.lower()}"
+
+		_upsert_template(self._meta_payload("en_US", "Hello"), self.account)
+
+		self.assertEqual(self._synced_label(), f"Order shipped {self.uid.lower()}")
+
+	def test_sync_makes_a_raw_name_label_readable(self):
+		self.template_name = f"order_shipped_{self.uid.lower()}"
+		_upsert_template(self._meta_payload("en_US", "Hello"), self.account)
+		frappe.db.set_value(
+			"WA Template", {"template_name": self.template_name}, "template_label", self.template_name
+		)
+
+		_upsert_template(self._meta_payload("en_US", "Hello"), self.account)
+
+		self.assertEqual(self._synced_label(), f"Order shipped {self.uid.lower()}")
+
+	def test_sync_keeps_a_label_someone_chose(self):
+		self.template_name = f"order_shipped_{self.uid.lower()}"
+		_upsert_template(self._meta_payload("en_US", "Hello"), self.account)
+		frappe.db.set_value(
+			"WA Template", {"template_name": self.template_name}, "template_label", "Shipping update"
+		)
+
+		_upsert_template(self._meta_payload("en_US", "Hello"), self.account)
+
+		self.assertEqual(self._synced_label(), "Shipping update")
+
 
 class IntegrationTestGetSendableTemplates(WithoutHostAccessGuards, IntegrationTestCase):
 	"""Sendable means bound to the DocType, or unbound with no variables to resolve."""
@@ -433,9 +566,10 @@ class IntegrationTestGetSendableTemplates(WithoutHostAccessGuards, IntegrationTe
 		return (
 			frappe.get_doc(
 				doctype="WA Account",
+				app="whatsapp",
 				account_name=f"_Test Sendable Acc {uid}",
 				status="Active",
-				phone_id="1234567890",
+				phone_id=f"phone_{uid}",
 				business_id="test_business",
 				app_id="test_app",
 				access_token="test_token",
@@ -593,6 +727,15 @@ class IntegrationTestGetSendableTemplates(WithoutHostAccessGuards, IntegrationTe
 		self.assertNotIn(dropped, names)
 		widened = get_sendable_templates("ToDo", filters={"status": "Pending"})
 		self.assertNotIn(pending, [t.name for t in widened])
+
+	def test_an_account_lists_only_its_own_templates(self):
+		own = self._make_template("own", reference_doctype="ToDo")
+		self.account = self._make_account()
+		other = self._make_template("other_account", reference_doctype="ToDo")
+
+		names = [t.name for t in get_sendable_templates("ToDo", account=self.account)]
+		self.assertIn(other, names)
+		self.assertNotIn(own, names)
 
 
 class TestUtils:
@@ -889,9 +1032,10 @@ class IntegrationTestRetiredLanguageCodePatch(IntegrationTestCase):
 		self.account = (
 			frappe.get_doc(
 				doctype="WA Account",
+				app="whatsapp",
 				account_name=f"_Test Retired Acc {self.uid}",
 				status="Active",
-				phone_id="1234567890",
+				phone_id=f"phone_{self.uid}",
 				business_id="test_business",
 				app_id="test_app",
 				access_token="test_token",

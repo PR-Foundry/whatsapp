@@ -19,7 +19,7 @@ function account(overrides: Partial<WhatsAppAccount> = {}): WhatsAppAccount {
     status: "Active",
     disabled: 0,
     auto_read_receipts: 0,
-    append_actions: [],
+    app: "whatsapp",
     ...overrides,
   };
 }
@@ -34,7 +34,7 @@ function site(answers: Record<string, Answer> = {}) {
     "frappe.client.save": ({ doc }) => ({ ...doc, modified: "2026-12-02 10:00:00" }),
     "frappe.client.insert": ({ doc }) => ({ ...doc, name: doc.account_name, modified: "2026-12-02 10:00:00" }),
     [`${API}.get_managed_append_doctypes`]: () => [],
-    [`${API}.get_append_field_options`]: () => [],
+    [`${API}.get_append_fields`]: () => ({}),
     [`${API}.check_webhook_subscription`]: () => SUBSCRIBED,
     [`${API}.ensure_webhook_subscription`]: () => ({ ...SUBSCRIBED, action: "subscribed" }),
     [`${API}.unsubscribe_webhook`]: () => ({ ...SUBSCRIBED, subscribed: false }),
@@ -111,7 +111,8 @@ describe("useAccount: saving", () => {
       "frappe.client.save": ({ doc }) => ({
         ...doc,
         phone_id: null,
-        append_actions: [{ append_to: "ToDo", trigger_on: "Incoming", timestamp_field: null }],
+        append_to: "ToDo",
+        timestamp_field: null,
       }),
     });
     const controller = await loaded();
@@ -120,20 +121,8 @@ describe("useAccount: saving", () => {
     await controller.save();
 
     expect("phone_id" in controller.doc).toBe(false);
-    expect(controller.doc.append_actions).toEqual([{ append_to: "ToDo", trigger_on: "Incoming" }]);
-  });
-
-  it("loads the mapping options of the saved rows", async () => {
-    site({
-      "frappe.client.save": ({ doc }) => ({ ...doc, append_actions: [{ append_to: "ToDo", trigger_on: "Incoming" }] }),
-      [`${API}.get_append_field_options`]: ({ target_doctype, slot }) => [{ label: slot, value: `${target_doctype}.${slot}` }],
-    });
-    const controller = await loaded();
-    controller.doc.account_name = "Renamed";
-
-    await controller.save();
-
-    expect(controller.optionsFor("ToDo", "sender_field")).toEqual([{ label: "sender_field", value: "ToDo.sender_field" }]);
+    expect(controller.doc.append_to).toBe("ToDo");
+    expect("timestamp_field" in controller.doc).toBe(false);
   });
 
   it("creates a new account without a load in between", async () => {
@@ -164,6 +153,48 @@ describe("useAccount: saving", () => {
     expect(controller.doc.phone_id).toBe("999");
     expect(controller.isDirty).toBe(true);
     expect(controller.error).toBeInstanceOf(Error);
+  });
+});
+
+describe("useAccount: append action", () => {
+  it("keeps the account's own app's managed doctypes choosable", async () => {
+    site({
+      "frappe.client.get": () => account({ app: "crm" }),
+      [`${API}.get_managed_append_doctypes`]: ({ app }) => (app === "crm" ? ["HD Ticket"] : ["CRM Lead", "HD Ticket"]),
+    });
+    const controller = await loaded();
+
+    expect(controller.managedDoctypes).toEqual(["HD Ticket"]);
+  });
+
+  it("clears the mappings of a new append-to doctype", async () => {
+    site({ "frappe.client.get": () => account({ append_to: "ToDo", sender_field: "description" }) });
+    const controller = await loaded();
+
+    controller.setAppendTo("Note");
+
+    expect(controller.doc.append_to).toBe("Note");
+    expect(controller.doc.sender_field).toBe("");
+  });
+
+  it("loads no options by itself, and all four pickers in one call when asked", async () => {
+    site({
+      "frappe.client.get": () => account({ append_to: "ToDo" }),
+      [`${API}.get_append_fields`]: ({ target_doctype }) => ({
+        sender_field: [{ label: "mobile", value: `${target_doctype}.mobile` }],
+        message_field: [{ label: "body", value: `${target_doctype}.body` }],
+      }),
+    });
+    const controller = await loaded();
+    const optionCalls = () => vi.mocked(call).mock.calls.filter(([method]) => method === `${API}.get_append_fields`);
+    expect(optionCalls()).toHaveLength(0);
+
+    await Promise.all([controller.loadOptions("ToDo"), controller.loadOptions("ToDo")]);
+    await controller.loadOptions("ToDo");
+
+    expect(optionCalls()).toHaveLength(1);
+    expect(controller.optionsFor("ToDo", "message_field")).toEqual([{ label: "body", value: "ToDo.body" }]);
+    expect(controller.optionsFor("ToDo", "timestamp_field")).toEqual([]);
   });
 });
 

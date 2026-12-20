@@ -104,7 +104,7 @@ function askDelete(row: TemplateListRow) {
 </script>
 
 <template>
-	<div ref="root" class="flex flex-col gap-6 text-ink-gray-8">
+	<div ref="root" class="flex flex-1 flex-col gap-6 text-ink-gray-8">
 		<div v-if="state !== 'error' && state !== 'empty'" class="flex items-center gap-2">
 			<TextInput
 				v-model="search"
@@ -116,7 +116,12 @@ function askDelete(row: TemplateListRow) {
 					<span class="lucide-search size-4 text-ink-gray-6" aria-hidden="true" />
 				</template>
 			</TextInput>
-			<Filter v-model="conditions" doctype="WA Template" :fields="FILTER_FIELDS" />
+			<!-- Filter has no icon-only form, so its label is hidden here, left for screen readers. -->
+			<div
+				class="flex shrink-0 [&_button>span.truncate]:sr-only [&_button:has(>span.truncate)]:px-1.5"
+			>
+				<Filter v-model="conditions" doctype="WA Template" :fields="FILTER_FIELDS" />
+			</div>
 			<!-- Meta owns approval, so a template's status moves only on a sync or a webhook. -->
 			<Button
 				v-if="canWrite"
@@ -128,7 +133,10 @@ function askDelete(row: TemplateListRow) {
 			/>
 		</div>
 
-		<div v-if="state === 'error'" class="flex flex-col items-center gap-3 py-16 text-center">
+		<div
+			v-if="state === 'error'"
+			class="my-auto flex flex-col items-center gap-3 py-16 text-center"
+		>
 			<p class="text-p-base text-ink-gray-7">
 				{{ __("Couldn't load templates") }}: {{ serverErrorMessage(controller.error) }}
 			</p>

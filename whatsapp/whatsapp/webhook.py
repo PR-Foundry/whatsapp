@@ -16,7 +16,7 @@ from werkzeug.wrappers import Response
 from whatsapp.whatsapp.api.utils import log, normalize_template_status
 from whatsapp.whatsapp.doctype.wa_message.wa_message import (
 	_get_whatsapp_client,
-	process_append_actions,
+	process_append_to,
 )
 from whatsapp.whatsapp.doctype.wa_profile.wa_profile import (
 	get_or_create_profile,
@@ -28,7 +28,8 @@ from whatsapp.whatsapp.flows.webhook import handle_flow_event
 MESSAGE_FIELDS = frozenset({"messages", "message_template_status_update"})
 
 
-@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], rate_limit=None)
 def handler():
 	"""Dispatch Meta webhook requests: GET verifies, POST delivers events."""
 	if frappe.request.method == "GET":
@@ -48,25 +49,25 @@ def _verify() -> Response:
 	token = frappe.form_dict.get("hub.verify_token")
 	challenge = frappe.form_dict.get("hub.challenge")
 
-	if mode != "subscribe" or not token or not challenge:
+	if mode != "subscribe" or not token or not isinstance(token, str) or not challenge:
 		return Response("invalid request", status=403, mimetype="text/plain")
 
-	settings = frappe.get_single("WA Settings")
-	if token != (settings.get("webhook_verify_token") or ""):
+	expected = frappe.db.get_single_value("WA Settings", "webhook_verify_token") or ""
+	if not hmac.compare_digest(token.encode(), expected.encode()):
 		return Response("token mismatch", status=403, mimetype="text/plain")
 
 	log("Info", "Webhook", "Webhook verified successfully")
 	return Response(challenge, status=200, mimetype="text/plain")
 
 
-def _receive() -> str:
-	"""Receive incoming webhook events from Meta. Always 200 + Content-Type: text/plain."""
+def _receive() -> str | Response:
+	"""Receive signed webhook events from Meta. Answers 200 + Content-Type: text/plain."""
 	payload = frappe.local.form_dict
 
 	# PR-Foundry/framework#304: fail closed, and write nothing for a refused request. The endpoint is
-	# guest-callable, so an optional secret or a logged failure lets anyone fill WA Log (Meta always
-	# signs with the app secret).
-	secret = frappe.get_single("WA Settings").get("webhook_secret")
+	# guest-callable, so logging a refusal lets anyone fill WA Log (Meta always signs with the app
+	# secret). Upstream's read of the secret as a Password field is kept (encrypt_webhook_secret).
+	secret = frappe.get_single("WA Settings").get_password("webhook_secret", raise_exception=False)
 	if not secret:
 		frappe.throw(_("Webhook secret is not configured"), frappe.PermissionError)
 	_verify_signature(secret)
@@ -82,16 +83,8 @@ def _receive() -> str:
 				_handle_messages(value)
 			elif field == "message_template_status_update":
 				_handle_template_status(value)
-			elif field == "flows" and secret:
-				handle_flow_event(entry.get("id"), value)
 			elif field == "flows":
-				# Unsigned, anyone could change a Flow's status; the daily Flow sync keeps it current.
-				log(
-					"Warning",
-					"Flow",
-					"Ignored a Flow webhook event: Flow events need the Webhook Secret in WA Settings",
-					response_data=value,
-				)
+				handle_flow_event(entry.get("id"), value)
 
 	frappe.response.http_status_code = 200
 	frappe.response["content_type"] = "text/plain"
@@ -115,14 +108,10 @@ def _handle_messages(value: dict) -> None:
 
 	account_name = frappe.db.get_value("WA Account", {"phone_id": phone_number_id}, "name")
 	if not account_name:
-		default_account = frappe.db.get_single_value("WA Settings", "default_account")
-		if default_account:
-			account_name = default_account
-		else:
-			msg = f"No account found for phone_number_id={phone_number_id} and no default account set"
-			log("Error", "Webhook", msg, response_data=value)
-			frappe.log_error(title="WhatsApp Webhook", message=msg)
-			return
+		msg = f"No WhatsApp account has phone_number_id={phone_number_id}"
+		log("Error", "Webhook", msg, response_data=value)
+		frappe.log_error(title="WhatsApp Webhook", message=msg)
+		return
 
 	contacts = value.get("contacts", [])
 	contact_profile = contacts[0].get("profile", {}) if contacts else {}
@@ -230,7 +219,7 @@ def _create_incoming_message(msg: dict, account_name: str, contact_profile: dict
 	doc.submit()
 	account_doc = frappe.get_cached_doc("WA Account", account_name)
 	if not account_doc.disabled:
-		process_append_actions(doc, trigger_on="Incoming")
+		process_append_to(doc)
 		doc.run_notifications("on_receive")
 
 	if not account_doc.disabled and account_doc.get("auto_read_receipts") and doc.get("message_id"):

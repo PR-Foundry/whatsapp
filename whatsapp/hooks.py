@@ -173,6 +173,7 @@ scheduler_events = {
 	"daily": [
 		"whatsapp.whatsapp.doctype.wa_template.wa_template.sync_all",
 		"whatsapp.whatsapp.flows.sync.sync_active_accounts",
+		"whatsapp.whatsapp.doctype.wa_account.wa_account.refresh_all_profiles",
 	],
 }
 
@@ -207,7 +208,7 @@ extend_doctype_class = {"Notification": "whatsapp.whatsapp.notification_channel.
 # Ignore links to specified DocTypes when deleting documents
 # -----------------------------------------------------------
 
-# ignore_links_on_delete = ["Communication", "ToDo"]
+ignore_links_on_delete = ["WA Log"]
 
 # Request Events
 # ----------------

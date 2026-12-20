@@ -8,12 +8,16 @@ import frappe
 from frappe.tests import IntegrationTestCase
 
 from whatsapp.whatsapp.doctype.wa_profile.wa_profile import get_or_create_profile
+from whatsapp.whatsapp.flows.meta_fixtures import messages_payload, set_webhook_secret, webhook_request
 from whatsapp.whatsapp.webhook import (
 	_create_incoming_message,
+	_handle_messages,
 	_handle_template_status,
 	_update_message_status,
 	handler,
 )
+
+WEBHOOK_SECRET = "test_app_secret"
 
 
 class TestWebhookNotifications(IntegrationTestCase):
@@ -31,6 +35,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		uid = frappe.generate_hash(length=6)
 		doc = frappe.get_doc(
 			doctype="WA Account",
+			app="whatsapp",
 			account_name=f"_Test Wh Acc {uid}",
 			status="Active",
 			phone_id=f"phone_{uid}",
@@ -83,7 +88,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		token = f"verify_{secrets.token_hex(8)}"
 		frappe.db.set_single_value("WA Settings", "webhook_verify_token", token)
 
-		frappe.form_dict = frappe._dict(
+		frappe.local.form_dict = frappe._dict(
 			{
 				"hub.mode": "subscribe",
 				"hub.verify_token": token,
@@ -101,7 +106,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		"""GET handler returns 403 text/plain when verify token doesn't match."""
 		frappe.db.set_single_value("WA Settings", "webhook_verify_token", "correct_token")
 
-		frappe.form_dict = frappe._dict(
+		frappe.local.form_dict = frappe._dict(
 			{
 				"hub.mode": "subscribe",
 				"hub.verify_token": "wrong_token",
@@ -114,6 +119,92 @@ class TestWebhookNotifications(IntegrationTestCase):
 		self.assertEqual(result.status_code, 403)
 		self.assertEqual(result.mimetype, "text/plain")
 		self.assertEqual(result.get_data(as_text=True), "token mismatch")
+
+	def test_handler_get_verification_rejects_a_token_that_is_not_ascii(self):
+		frappe.db.set_single_value("WA Settings", "webhook_verify_token", "correct_token")
+
+		frappe.local.form_dict = frappe._dict(
+			{"hub.mode": "subscribe", "hub.verify_token": "tökén", "hub.challenge": "challenge_abc"}
+		)
+		self._bind_request("GET")
+
+		self.assertEqual(handler().status_code, 403)
+
+	def test_handler_get_verification_rejects_a_token_that_is_not_text(self):
+		frappe.db.set_single_value("WA Settings", "webhook_verify_token", "1")
+
+		frappe.local.form_dict = frappe._dict(
+			{"hub.mode": "subscribe", "hub.verify_token": 1, "hub.challenge": "challenge_abc"}
+		)
+		self._bind_request("GET")
+
+		self.assertEqual(handler().status_code, 403)
+
+	def test_handler_get_verification_rejects_any_token_when_none_is_set(self):
+		frappe.db.set_single_value("WA Settings", "webhook_verify_token", "")
+
+		frappe.local.form_dict = frappe._dict(
+			{"hub.mode": "subscribe", "hub.verify_token": "any_token", "hub.challenge": "challenge_abc"}
+		)
+		self._bind_request("GET")
+
+		self.assertEqual(handler().status_code, 403)
+
+	def _text_event(self, account: str) -> dict:
+		message = {
+			"from": "15550001111",
+			"id": f"wamid.{secrets.token_hex(8)}",
+			"timestamp": "1700000000",
+			"type": "text",
+			"text": {"body": "Hello"},
+		}
+		return messages_payload(frappe.db.get_value("WA Account", account, "phone_id"), message)
+
+	def _post(self, payload: dict, request: MagicMock):
+		frappe.local.form_dict = frappe._dict(payload)
+		frappe.local.request = request
+		self.addCleanup(
+			lambda: delattr(frappe.local, "request") if hasattr(frappe.local, "request") else None
+		)
+		return handler()
+
+	def _is_stored(self, payload: dict) -> bool:
+		message_id = payload["entry"][0]["changes"][0]["value"]["messages"][0]["id"]
+		return bool(frappe.db.exists("WA Message", {"message_id": message_id}))
+
+	def test_handler_post_is_refused_without_a_webhook_secret(self):
+		# The fork refuses with nothing written, WA Log included (PR-Foundry/framework#304).
+		set_webhook_secret("")
+		payload = self._text_event(self._make_account())
+		logs_before = frappe.db.count("WA Log")
+
+		with self.assertRaises(frappe.PermissionError):
+			self._post(payload, MagicMock(method="POST", headers={}))
+		self.assertFalse(self._is_stored(payload))
+		self.assertEqual(frappe.db.count("WA Log"), logs_before)
+
+	def test_handler_post_with_a_valid_signature_stores_the_message(self):
+		set_webhook_secret(WEBHOOK_SECRET)
+		payload = self._text_event(self._make_account())
+
+		self.assertEqual(self._post(payload, webhook_request(payload, WEBHOOK_SECRET)), "ok")
+		self.assertTrue(self._is_stored(payload))
+
+	def test_handler_post_with_a_bad_signature_is_refused(self):
+		set_webhook_secret(WEBHOOK_SECRET)
+		payload = self._text_event(self._make_account())
+
+		with self.assertRaises(frappe.AuthenticationError):
+			self._post(payload, webhook_request(payload, "another_secret"))
+		self.assertFalse(self._is_stored(payload))
+
+	def test_handler_post_without_a_signature_is_refused(self):
+		set_webhook_secret(WEBHOOK_SECRET)
+		payload = self._text_event(self._make_account())
+
+		with self.assertRaises(frappe.AuthenticationError):
+			self._post(payload, MagicMock(method="POST", headers={}))
+		self.assertFalse(self._is_stored(payload))
 
 	# -------------------------------------------------------------------------
 	# on_receive
@@ -129,7 +220,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 	# PR-Foundry/framework#304: an unauthenticated POST must be refused before anything is written,
 	# or any anonymous caller can fill WA Log on every site that carries the app.
 	def test_post_without_a_configured_secret_is_refused_and_writes_nothing(self):
-		frappe.db.set_single_value("WA Settings", "webhook_secret", "")
+		set_webhook_secret("")
 		before = self._wa_log_count()
 		self._post('{"object": "whatsapp_business_account", "entry": []}')
 
@@ -138,7 +229,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		self.assertEqual(self._wa_log_count(), before)
 
 	def test_post_with_a_bad_signature_is_refused_and_writes_nothing(self):
-		frappe.db.set_single_value("WA Settings", "webhook_secret", "s3cret")
+		set_webhook_secret("s3cret")
 		before = self._wa_log_count()
 		self._post('{"object": "whatsapp_business_account", "entry": []}', signature="sha256=deadbeef")
 
@@ -150,7 +241,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		import hashlib
 		import hmac
 
-		frappe.db.set_single_value("WA Settings", "webhook_secret", "s3cret")
+		set_webhook_secret("s3cret")
 		body = '{"object": "whatsapp_business_account", "entry": []}'
 		digest = hmac.new(b"s3cret", body.encode(), hashlib.sha256).hexdigest()
 		self._post(body, signature=f"sha256={digest}")
@@ -192,17 +283,14 @@ class TestWebhookNotifications(IntegrationTestCase):
 		self.assertEqual(docstatus, 1)
 
 	def test_repeated_messages_from_one_sender_share_one_record(self):
-		"""A conversation opens one record through the append action; replies attach to it."""
-		acc = self._make_account()
-		account = frappe.get_doc("WA Account", acc)
-		account.append(
-			"append_actions",
+		"""A conversation opens one record through `append_to`; replies are not filed under it."""
+		account = frappe.get_doc("WA Account", self._make_account())
+		account.update(
 			{
 				"append_to": "Print Heading",
-				"trigger_on": "Incoming",
 				"sender_field": "description",
 				"sender_name_field": "print_heading",
-			},
+			}
 		)
 		account.save()
 		sender = f"Repeat Sender {frappe.generate_hash(length=6)}"
@@ -216,27 +304,51 @@ class TestWebhookNotifications(IntegrationTestCase):
 					"type": "text",
 					"text": {"body": f"message {index}"},
 				},
-				acc,
+				account.name,
 				contact_profile={"name": sender},
 			)
 
 		created = frappe.get_all("Print Heading", filters={"print_heading": sender}, pluck="name")
 		self.assertEqual(len(created), 1)
 		self.assertEqual(frappe.db.get_value("Print Heading", created[0], "description"), "+14155552673")
+		profile = frappe.db.get_value("WA Message", {"message_id": "wa_msg_repeat_0"}, "to")
+		links = frappe.get_doc("WA Profile", profile).links
+		self.assertEqual(
+			[(link.link_doctype, link.link_name) for link in links], [("Print Heading", created[0])]
+		)
 		references = frappe.get_all(
 			"WA Message",
 			filters={"message_id": ("like", "wa_msg_repeat_%")},
 			pluck="reference_docname",
 		)
-		self.assertEqual(references, [created[0]] * 3)
+		self.assertEqual(references, [None] * 3)
+
+	def test_unknown_phone_number_id_stores_nothing_and_logs_an_error(self):
+		phone_number_id = f"unknown_{frappe.generate_hash(length=8)}"
+		message_id = f"wa_msg_{phone_number_id}"
+		self._make_account()
+
+		_handle_messages(
+			{
+				"metadata": {"phone_number_id": phone_number_id},
+				"messages": [
+					{"from": "14155552675", "id": message_id, "type": "text", "text": {"body": "hi"}}
+				],
+			}
+		)
+
+		self.assertFalse(frappe.db.exists("WA Message", {"message_id": message_id}))
+		self.assertTrue(
+			frappe.db.exists(
+				"WA Log",
+				{"level": "Error", "event_type": "Webhook", "message": ("like", f"%{phone_number_id}%")},
+			)
+		)
 
 	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.mark_as_read")
 	def test_disabled_account_stores_incoming_without_acting_on_it(self, mock_mark_read):
 		account = frappe.get_doc("WA Account", self._make_account())
-		account.append(
-			"append_actions",
-			{"append_to": "Print Heading", "trigger_on": "Incoming", "sender_name_field": "print_heading"},
-		)
+		account.update({"append_to": "Print Heading", "sender_name_field": "print_heading"})
 		account.auto_read_receipts = 1
 		account.disabled = 1
 		account.save()

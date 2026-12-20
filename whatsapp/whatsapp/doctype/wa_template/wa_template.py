@@ -395,6 +395,11 @@ def normalize_string(s: str) -> str:
 	return normalized_label.lower()
 
 
+def readable_label(template_name: str) -> str:
+	"""`order_shipped` as "Order shipped": the label a synced template shows, since Meta has only the name."""
+	return " ".join(template_name.replace("_", " ").split()).capitalize()
+
+
 def get_template_variables(s: str) -> list[str]:
 	if not s:
 		return []
@@ -505,6 +510,8 @@ def _upsert_template(template_data: dict, account_name: str) -> tuple[str, bool]
 		doc = frappe.get_doc("WA Template", existing[0])
 		doc.flags.from_sync = True
 		doc.whatsapp_account = account_name
+		if doc.template_label == parsed["template_name"]:
+			doc.template_label = readable_label(parsed["template_name"])
 		doc.status = parsed.get("status", "Pending")
 		doc.template_type = parsed["template_type"]
 		doc.header_type = parsed.get("header_type", "Text")
@@ -539,7 +546,7 @@ def _upsert_template(template_data: dict, account_name: str) -> tuple[str, bool]
 	doc = frappe.get_doc(
 		{
 			"doctype": "WA Template",
-			"template_label": parsed["template_name"],
+			"template_label": readable_label(parsed["template_name"]),
 			"template_name": parsed["template_name"],
 			"whatsapp_account": account_name,
 			"whatsapp_template_id": whatsapp_template_id,
@@ -607,7 +614,6 @@ def sync_from_account(account_name: str) -> dict:
 			skipped.append(name)
 
 	_mark_deleted_templates(meta_variants, account_name)
-	frappe.db.commit()
 
 	log(
 		"Info",
@@ -654,6 +660,7 @@ def create_template_and_push(doc_data: dict, account_name: str) -> dict:
 		doc = frappe.new_doc("WA Template")
 		doc.update(doc_data)
 	else:
+		frappe.has_permission("WA Template", "write", doc=existing_name, throw=True)
 		doc = frappe.get_doc("WA Template", existing_name)
 		if doc.whatsapp_template_id:
 			frappe.throw(
@@ -666,6 +673,9 @@ def create_template_and_push(doc_data: dict, account_name: str) -> dict:
 		doc.update(doc_data)
 
 	doc.whatsapp_account = account_name
+	# Meta keeps a pushed template even when the save below is refused, so check first.
+	doc.check_permission("create" if doc.is_new() else "write")
+	frappe.has_permission("WA Account", "read", doc=account_name, throw=True)
 
 	whatsapp = _get_whatsapp_client(account_name)
 
@@ -722,23 +732,24 @@ def get_sendable_templates(
 	reference_doctype: str,
 	reference_docname: str | None = None,
 	filters: dict | None = None,
+	account: str | None = None,
 ) -> list[dict]:
 	"""Return Approved templates that can be sent from the given DocType.
 
 	Sendable means bound to that doctype, or unbound with no variables. Unbound templates
 	with variables have nothing to resolve them from (see DESIGN_DECISIONS.md). `filters`
-	narrows the list further; with `reference_docname`, mapped variables in the header and
-	body come back filled from that document, as the sent message will be.
+	narrows the list further, and `account` keeps only that account's templates; with
+	`reference_docname`, mapped variables in the header and body come back filled from that
+	document, as the sent message will be.
 	"""
 	run_access_guards()
 
+	own_filters = {"status": "Approved", "reference_doctype": ["in", [reference_doctype, ""]]}
+	if account:
+		own_filters["whatsapp_account"] = account
 	templates = frappe.get_all(
 		"WA Template",
-		filters={
-			**(filters or {}),
-			"status": "Approved",
-			"reference_doctype": ["in", [reference_doctype, ""]],
-		},
+		filters={**(filters or {}), **own_filters},
 		fields=[
 			"name",
 			"template_label",
