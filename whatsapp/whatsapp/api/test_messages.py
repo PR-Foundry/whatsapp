@@ -51,6 +51,22 @@ from whatsapp.whatsapp.doctype.wa_template.wa_template import (
 EXTRA_TEST_RECORD_DEPENDENCIES = []
 
 PLAIN_USER = "_test_wa_messages_plain@example.com"
+SHARE_USER = "test1@example.com"
+
+
+def _user_named_by(email: str) -> str:
+	"""The name of the User whose address is `email`, created if absent.
+
+	Frappe v16 names a new User by a random hash, the address living in `User.email`, so a test
+	must never use an address where a User name is wanted."""
+	name = frappe.db.get_value("User", {"email": email}, "name")
+	if name:
+		return name
+	return (
+		frappe.get_doc(doctype="User", email=email, first_name="WA Test", send_welcome_email=0)
+		.insert(ignore_permissions=True)
+		.name
+	)
 
 
 class WithoutHostAccessGuards:
@@ -1680,17 +1696,39 @@ class IntegrationTestGetMessagesThroughLinks(WithoutHostAccessGuards, Integratio
 			reference_doctype="ToDo",
 			reference_docname=other,
 		).insert()
-		frappe.share.add("ToDo", self.todo, "test1@example.com", read=1)
+		frappe.share.add("ToDo", self.todo, _user_named_by(SHARE_USER), read=1)
 
-		with self.set_user("test1@example.com"):
+		with self.set_user(_user_named_by(SHARE_USER)):
 			names = [m["name"] for m in get_messages(json.dumps([["ToDo", self.todo]]))]
 		self.assertNotIn(hidden.name, names)
 		self.assertEqual(len(names), 1)
 
-		frappe.share.add("ToDo", other, "test1@example.com", read=1)
-		with self.set_user("test1@example.com"):
+		frappe.share.add("ToDo", other, _user_named_by(SHARE_USER), read=1)
+		with self.set_user(_user_named_by(SHARE_USER)):
 			names = [m["name"] for m in get_messages(json.dumps([["ToDo", self.todo]]))]
 		self.assertIn(hidden.name, names)
+
+
+class IntegrationTestHashNamedUsers(IntegrationTestCase):
+	"""frappe develop names a new User by a random hash (PR-Foundry/framework#472)."""
+
+	def test_a_user_is_found_by_address_when_its_name_is_a_hash(self):
+		email = f"_test_wa_hash_{frappe.generate_hash(length=6)}@example.com"
+		original = frappe.get_doc(
+			doctype="User", email=email, first_name="WA Hash", send_welcome_email=0
+		).insert()
+		hashed = frappe.rename_doc("User", original.name, frappe.generate_hash(length=12), force=True)
+		todo = frappe.get_doc(doctype="ToDo", description="_Test WhatsApp hash user").insert()
+
+		# The address is no User name, so sharing under it is what failed on a fresh site.
+		with self.assertRaises(frappe.LinkValidationError):
+			frappe.share.add("ToDo", todo.name, email, read=1)
+
+		resolved = _user_named_by(email)
+		self.assertEqual(resolved, hashed)
+		frappe.share.add("ToDo", todo.name, resolved, read=1)
+		with self.set_user(resolved):
+			self.assertTrue(frappe.has_permission("ToDo", "read", todo.name))
 
 
 @patch("whatsapp.whatsapp.api.messages._submit")
@@ -1812,22 +1850,22 @@ class IntegrationTestSendRules(WithoutHostAccessGuards, IntegrationTestCase):
 		other = frappe.get_doc(doctype="ToDo", description="_Test WhatsApp other record").insert().name
 		profile = get_or_create_profile(self.phone, account)
 		link_profile(profile, "ToDo", other)
-		frappe.share.add("ToDo", self.todo, "test1@example.com", read=1)
+		frappe.share.add("ToDo", self.todo, _user_named_by(SHARE_USER), read=1)
 		return profile, other
 
 	def test_a_user_cannot_join_a_conversation_only_on_records_they_cannot_read(self, _submit):
 		profile, _other = self._conversation_on_another_record(self._account())
 
-		with self.set_user("test1@example.com"), self.assertRaises(frappe.PermissionError):
+		with self.set_user(_user_named_by(SHARE_USER)), self.assertRaises(frappe.PermissionError):
 			self._send()
 
 		self.assertFalse(self._linked_to_todo(profile))
 
 	def test_a_user_who_can_read_a_linked_record_joins_the_conversation(self, _submit):
 		profile, other = self._conversation_on_another_record(self._account())
-		frappe.share.add("ToDo", other, "test1@example.com", read=1)
+		frappe.share.add("ToDo", other, _user_named_by(SHARE_USER), read=1)
 
-		with self.set_user("test1@example.com"):
+		with self.set_user(_user_named_by(SHARE_USER)):
 			message = self._send()
 
 		self.assertEqual(message.to, profile)
@@ -1837,7 +1875,7 @@ class IntegrationTestSendRules(WithoutHostAccessGuards, IntegrationTestCase):
 		profile, other = self._conversation_on_another_record(self._account())
 		frappe.db.delete("ToDo", other)
 
-		with self.set_user("test1@example.com"):
+		with self.set_user(_user_named_by(SHARE_USER)):
 			self.assertEqual(self._send().to, profile)
 
 	def test_the_only_account_serving_the_record_is_used(self, _submit):
@@ -1964,10 +2002,7 @@ class IntegrationTestPermissionGates(WithoutHostAccessGuards, IntegrationTestCas
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		if not frappe.db.exists("User", PLAIN_USER):
-			frappe.get_doc(
-				doctype="User", email=PLAIN_USER, first_name="WA Plain", send_welcome_email=0
-			).insert()
+		cls.plain_user = _user_named_by(PLAIN_USER)
 
 	def test_plain_user_is_refused(self):
 		endpoints = [
@@ -1979,7 +2014,7 @@ class IntegrationTestPermissionGates(WithoutHostAccessGuards, IntegrationTestCas
 			(sync_from_account, ("_Test Account",)),
 			(sync_all, ()),
 		]
-		with self.set_user(PLAIN_USER):
+		with self.set_user(self.plain_user):
 			for endpoint, args in endpoints:
 				with self.subTest(endpoint=endpoint.__name__), self.assertRaises(frappe.PermissionError):
 					endpoint(*args)
@@ -1987,9 +2022,9 @@ class IntegrationTestPermissionGates(WithoutHostAccessGuards, IntegrationTestCas
 	def test_a_readable_reference_authorises_the_send_without_message_create(self):
 		"""Past the gate the send fails on choosing the conversation, not on permission."""
 		todo = frappe.get_doc(doctype="ToDo", description="_Test WhatsApp reference").insert()
-		frappe.share.add("ToDo", todo.name, PLAIN_USER, read=1)
+		frappe.share.add("ToDo", todo.name, self.plain_user, read=1)
 		with (
-			self.set_user(PLAIN_USER),
+			self.set_user(self.plain_user),
 			patch(
 				"whatsapp.whatsapp.api.messages._resolve_conversation",
 				side_effect=frappe.ValidationError("past the gate"),

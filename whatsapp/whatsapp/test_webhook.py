@@ -160,7 +160,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		}
 		return messages_payload(frappe.db.get_value("WA Account", account, "phone_id"), message)
 
-	def _post(self, payload: dict, request: MagicMock):
+	def _post_event(self, payload: dict, request: MagicMock):
 		frappe.local.form_dict = frappe._dict(payload)
 		frappe.local.request = request
 		self.addCleanup(
@@ -179,7 +179,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		logs_before = frappe.db.count("WA Log")
 
 		with self.assertRaises(frappe.PermissionError):
-			self._post(payload, MagicMock(method="POST", headers={}))
+			self._post_event(payload, MagicMock(method="POST", headers={}))
 		self.assertFalse(self._is_stored(payload))
 		self.assertEqual(frappe.db.count("WA Log"), logs_before)
 
@@ -187,7 +187,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		set_webhook_secret(WEBHOOK_SECRET)
 		payload = self._text_event(self._make_account())
 
-		self.assertEqual(self._post(payload, webhook_request(payload, WEBHOOK_SECRET)), "ok")
+		self.assertEqual(self._post_event(payload, webhook_request(payload, WEBHOOK_SECRET)), "ok")
 		self.assertTrue(self._is_stored(payload))
 
 	def test_handler_post_with_a_bad_signature_is_refused(self):
@@ -195,7 +195,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		payload = self._text_event(self._make_account())
 
 		with self.assertRaises(frappe.AuthenticationError):
-			self._post(payload, webhook_request(payload, "another_secret"))
+			self._post_event(payload, webhook_request(payload, "another_secret"))
 		self.assertFalse(self._is_stored(payload))
 
 	def test_handler_post_without_a_signature_is_refused(self):
@@ -203,7 +203,7 @@ class TestWebhookNotifications(IntegrationTestCase):
 		payload = self._text_event(self._make_account())
 
 		with self.assertRaises(frappe.AuthenticationError):
-			self._post(payload, MagicMock(method="POST", headers={}))
+			self._post_event(payload, MagicMock(method="POST", headers={}))
 		self.assertFalse(self._is_stored(payload))
 
 	# -------------------------------------------------------------------------
