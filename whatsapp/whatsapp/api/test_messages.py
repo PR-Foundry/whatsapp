@@ -58,6 +58,10 @@ SHARE_USER = "test1@example.com"
 def _delete_user(name: str) -> None:
 	"""Remove a helper User and commit, so a hook that committed its insert leaves nothing."""
 	frappe.set_user("Administrator")
+	# Drive's User after_insert adds a Drive Settings row named after the user; a forced User
+	# delete leaves it, and a User re-created under the same name then collides with it.
+	if frappe.db.table_exists("Drive Settings"):
+		frappe.db.delete("Drive Settings", {"user": name})
 	frappe.delete_doc("User", name, force=True, ignore_permissions=True, ignore_missing=True)
 	frappe.db.commit()
 

@@ -34,6 +34,10 @@ class IntegrationTestWALog(IntegrationTestCase):
 	@staticmethod
 	def _delete_manager(name):
 		frappe.set_user("Administrator")
+		# Drive's User after_insert adds a Drive Settings row named after the user; a forced
+		# User delete leaves it, and the next test's User of the same name collides with it.
+		if frappe.db.table_exists("Drive Settings"):
+			frappe.db.delete("Drive Settings", {"user": name})
 		frappe.delete_doc("User", name, force=True, ignore_permissions=True, ignore_missing=True)
 		frappe.db.commit()
 
