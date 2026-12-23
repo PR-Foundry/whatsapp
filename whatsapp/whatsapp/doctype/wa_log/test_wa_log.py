@@ -28,6 +28,14 @@ class IntegrationTestWALog(IntegrationTestCase):
 				.insert()
 				.name
 			)
+			# explicit: a host app's User hook that commits would outlive the class rollback
+			self.addCleanup(self._delete_manager, self.manager)
+
+	@staticmethod
+	def _delete_manager(name):
+		frappe.set_user("Administrator")
+		frappe.delete_doc("User", name, force=True, ignore_permissions=True, ignore_missing=True)
+		frappe.db.commit()
 
 	def test_no_one_can_create_or_edit_a_log(self):
 		name = log("Info", "System", "from code")

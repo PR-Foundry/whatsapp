@@ -10,6 +10,7 @@ Descended from `crm.api.whatsapp`'s suite, so two contract changes are asserted 
 import datetime
 import json
 import secrets
+import unittest
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
@@ -54,19 +55,31 @@ PLAIN_USER = "_test_wa_messages_plain@example.com"
 SHARE_USER = "test1@example.com"
 
 
+def _delete_user(name: str) -> None:
+	"""Remove a helper User and commit, so a hook that committed its insert leaves nothing."""
+	frappe.set_user("Administrator")
+	frappe.delete_doc("User", name, force=True, ignore_permissions=True, ignore_missing=True)
+	frappe.db.commit()
+
+
 def _user_named_by(email: str) -> str:
 	"""The name of the User whose address is `email`, created if absent.
 
 	Frappe v16 names a new User by a random hash, the address living in `User.email`, so a test
-	must never use an address where a User name is wanted."""
+	must never use an address where a User name is wanted.
+
+	A User this creates is deleted explicitly when the module ends: the class rollback does not
+	remove it when a host app's User hook commits (Drive's does)."""
 	name = frappe.db.get_value("User", {"email": email}, "name")
 	if name:
 		return name
-	return (
+	name = (
 		frappe.get_doc(doctype="User", email=email, first_name="WA Test", send_welcome_email=0)
 		.insert(ignore_permissions=True)
 		.name
 	)
+	unittest.addModuleCleanup(_delete_user, name)
+	return name
 
 
 class WithoutHostAccessGuards:
@@ -1718,6 +1731,8 @@ class IntegrationTestHashNamedUsers(IntegrationTestCase):
 			doctype="User", email=email, first_name="WA Hash", send_welcome_email=0
 		).insert()
 		hashed = frappe.rename_doc("User", original.name, frappe.generate_hash(length=12), force=True)
+		# explicit: a host app's User hook that commits would leave the rename behind
+		self.addCleanup(_delete_user, hashed)
 		todo = frappe.get_doc(doctype="ToDo", description="_Test WhatsApp hash user").insert()
 
 		# The address is no User name, so sharing under it is what failed on a fresh site.
